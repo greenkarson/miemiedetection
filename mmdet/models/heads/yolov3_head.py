@@ -48,6 +48,11 @@ def _de_sigmoid(x, eps=1e-7):
     x = -torch.log(x)
     return x
 
+def _de_sigmoid_optimized(x, eps=1e-7):
+    # 一次性截断到 [eps, 1 - eps]（避免 log(0) 或 log(1) 的极端情况）
+    x = torch.clamp(x, eps, 1.0 - eps)
+    # 直接计算 logit(x) = log(x / (1 - x))
+    return torch.log(x / (1.0 - x))
 
 def _postprocess_output(ioup, output, an_num, num_classes, iou_aware_factor):
     """
@@ -407,8 +412,19 @@ class YOLOv3Head(torch.nn.Module):
 
         self.iou_aware = iou_aware
         self.iou_aware_factor = iou_aware_factor
+        # print(anchors)
+        # [[10, 13], [16, 30], [33, 23], [30, 61], [62, 45], [59, 119], [116, 90], [156, 198], [373, 326]]
+        # print(len(anchors)) 9
+        self.no = num_classes + 6  # number of outputs per anchor
+        self.nl = len(anchor_masks)  # number of detection layers
+        self.na = 3 # number of anchors
+        self.grid = [torch.empty(0) for _ in range(self.nl)]  # init grid
+        self.anchor_grid = [torch.empty(0) for _ in range(self.nl)]  # init anchor grid
+        # self.register_buffer('anchors', torch.tensor(anchors).float().view(self.nl, -1, 2))  # shape(nl,na,2)
 
         self.parse_anchor(anchors, anchor_masks)
+        # [[[116, 90], [156, 198], [373, 326]], [[30, 61], [62, 45], [59, 119]], [[10, 13], [16, 30], [33, 23]]]
+        # print(self.tmp_anchors)
         self.num_outputs = len(self.anchors)
         self.data_format = data_format
         self.nms_cfg = nms_cfg
@@ -424,12 +440,12 @@ class YOLOv3Head(torch.nn.Module):
         self._anchors = _anchors   # [9, 2]
 
         self.yolo_outputs = []
-        for i in range(len(self.anchors)):
-
+        for i in range(len(self.tmp_anchors)):
             if self.iou_aware:
-                num_filters = len(self.anchors[i]) * (self.num_classes + 6)
+                num_filters = len(self.tmp_anchors[i]) * (self.num_classes + 6)
             else:
-                num_filters = len(self.anchors[i]) * (self.num_classes + 5)
+                num_filters = len(self.tmp_anchors[i]) * (self.num_classes + 5)
+                # print(num_filters, len(self.tmp_anchors[i]))
             name = 'yolo_output_{}'.format(i)
             yolo_output = torch.nn.Conv2d(
                 in_channels=self.in_channels[i],
@@ -443,7 +459,8 @@ class YOLOv3Head(torch.nn.Module):
             self.yolo_outputs.append(yolo_output)
 
     def parse_anchor(self, anchors, anchor_masks):
-        self.anchors = [[anchors[i] for i in mask] for mask in anchor_masks]
+        self.tmp_anchors = [[anchors[i] for i in mask] for mask in anchor_masks]
+        self.register_buffer('anchors', torch.tensor(self.tmp_anchors).float().view(self.nl, -1, 2))  # shape(nl,na,2)
         self.mask_anchors = []
         anchor_num = len(anchors)
         for masks in anchor_masks:
@@ -453,63 +470,112 @@ class YOLOv3Head(torch.nn.Module):
                 self.mask_anchors[-1].extend(anchors[mask])
 
     def get_loss(self, feats, gt_bbox, targets):
-        assert len(feats) == len(self.anchors)
+        assert len(feats) == len(self.tmp_anchors)
         yolo_outputs = []
         for i, feat in enumerate(feats):
             yolo_output = self.yolo_outputs[i](feat)
             if self.data_format == 'NHWC':
                 yolo_output = yolo_output.permute(0, 3, 1, 2)
             yolo_outputs.append(yolo_output)
-        return self.loss(yolo_outputs, gt_bbox, targets, self.anchors)
+        return self.loss(yolo_outputs, gt_bbox, targets, self.tmp_anchors)
+
+    def _make_grid(self, nx=20, ny=20, i=0, torch_1_10=True):
+        d = self.anchors[i].device
+        t = self.anchors[i].dtype
+        shape = 1, self.na, ny, nx, 2  # grid shape
+        y, x = torch.arange(ny, device=d, dtype=t), torch.arange(nx, device=d, dtype=t)
+        yv, xv = torch.meshgrid(y, x, indexing='ij') if torch_1_10 else torch.meshgrid(y, x)  # torch>=0.7 compatibility
+        grid = torch.stack((xv, yv), 2).expand(shape)  - (self.scale_x_y - 1.0) * 0.5 # add grid offset
+        anchor_grid = (self.anchors[i]).view((1, self.na, 1, 1, 2)).expand(shape)
+        return grid, anchor_grid
 
     def forward(self, feats, im_size=None, gt_bbox=None, targets=None):
         '''
         获得损失（训练）、推理 都要放在forward()中进行，否则DDP会计算错误结果。
         '''
+        boxes = []
+        scores = []
+
+        z = [] 
         if self.training:
             return self.get_loss(feats, gt_bbox, targets)
         else:
-            assert len(feats) == len(self.anchors)
-            yolo_outputs = []
+            assert len(feats) == len(self.tmp_anchors)
             for i, feat in enumerate(feats):
                 yolo_output = self.yolo_outputs[i](feat)
-                if self.data_format == 'NHWC':
-                    yolo_output = yolo_output.permute(0, 3, 1, 2)
-                yolo_outputs.append(yolo_output)
-            # outputs里为大中小感受野的输出
-            outputs = yolo_outputs
-
-            boxes = []
-            scores = []
-            for i, out in enumerate(outputs):
+                
+                # convert onnx
+                # _________________________________________________________________________________________________
+                bs, c, ny, nx = yolo_output.shape
+                # print("-----------------------")
                 if self.iou_aware:
-                    na = len(self.anchors[i])
-                    ioup, x = out[:, 0:na, :, :], out[:, na:, :, :]
-                    b, c, h, w = x.shape
-                    no = c // na
-                    x = x.reshape((b, na, no, h * w))
-                    ioup = ioup.reshape((b, na, 1, h * w))
-                    obj = x[:, :, 4:5, :]
-                    ioup = torch.sigmoid(ioup)
+                    ioup, x = torch.split(yolo_output, [self.na, int(c - self.na)], dim=1)
+                    x = x.view(int(bs), self.na, 85, int(ny), int(nx)).permute(0, 1, 3, 4, 2).contiguous()
+                    xy, wh, obj, cls = torch.split(x, [2, 2, 1, self.num_classes], dim=-1)
+                    # 计算调整后的置信度
+                    iou_p = torch.sigmoid(ioup).view(int(bs), self.na, int(ny), int(nx), 1)
                     obj = torch.sigmoid(obj)
-                    obj_t = (obj**(1 - self.iou_aware_factor)) * (
-                        ioup**self.iou_aware_factor)
-                    obj_t = _de_sigmoid(obj_t)
-                    loc_t = x[:, :, :4, :]
-                    cls_t = x[:, :, 5:, :]
-                    y_t = torch.cat([loc_t, obj_t, cls_t], 2)
-                    out = y_t.reshape((b, c, h, w))
-                box, score = paddle_yolo_box(out, self._anchors[self.anchor_masks[i]], self.downsample[i],
-                                             self.num_classes, self.scale_x_y, im_size, self.clip_bbox,
-                                             conf_thresh=self.nms_cfg['score_threshold'])
-                boxes.append(box)
-                scores.append(score)
+                    obj = (obj**(1 - self.iou_aware_factor)) * (iou_p**self.iou_aware_factor)
+                else:
+                    x = yolo_output.view(int(bs), self.na, 85, int(ny), int(nx)).permute(0, 1, 3, 4, 2).contiguous()
+                    xy, wh, obj, cls = x.split((2, 2, 1, self.num_classes), 4)
+                    obj = torch.sigmoid(obj)
+                    
+                # y_t = torch.cat([xy, wh, obj, cls], dim=-1)
+                # box, score = paddle_yolo_box(y_t, self._anchors[self.anchor_masks[i]], self.downsample[i],
+                #                              self.num_classes, self.scale_x_y, im_size, self.clip_bbox,
+                #                              conf_thresh=self.nms_cfg['score_threshold'])
+                
+
+                self.grid[i], self.anchor_grid[i] = self._make_grid(int(nx), int(ny), i)
+                pred_xy = (self.scale_x_y * xy.sigmoid() + self.grid[i]) * self.downsample[i]
+                pred_wh = (torch.exp(wh) * self.anchor_grid[i])
+                
+                pred_xyxy = torch.cat([
+                    pred_xy - pred_wh / 2,  # 左上角
+                    pred_xy + pred_wh / 2   # 右下角
+                ], dim=-1)
+
+                # 计算得分
+                pred_scores = obj * cls.sigmoid()      # [1,3,40,40,80]
+
+                # 调整维度顺序并展平 [1,4800,4]和[1,4800,80]
+                pred_xyxy = pred_xyxy.reshape(int(bs), -1, 4)
+                pred_scores = pred_scores.reshape(int(bs), -1, self.num_classes)
+                z.append(torch.cat((pred_xyxy, pred_scores), -1))
+
+                _im_size_h = im_size[:, 0:1]
+                _im_size_w = im_size[:, 1:2]
+                _im_size = T.cat([_im_size_w, _im_size_h], 1)
+                _im_size = _im_size.unsqueeze(1)
+                _im_size = _im_size.repeat((1, pred_xyxy.shape[1], 1))
+                pred_x0y0 = pred_xyxy[:, :, 0:2] / nx / self.downsample[i] * _im_size
+                pred_x1y1 = pred_xyxy[:, :, 2:4] / ny / self.downsample[i] * _im_size
+                if self.clip_bbox:
+                    x0 = pred_x0y0[:, :, 0:1]
+                    y0 = pred_x0y0[:, :, 1:2]
+                    x1 = pred_x1y1[:, :, 0:1]
+                    y1 = pred_x1y1[:, :, 1:2]
+                    x0 = torch.where(x0 < 0, x0 * 0, x0)
+                    y0 = torch.where(y0 < 0, y0 * 0, y0)
+                    x1 = torch.where(x1 > _im_size[:, :, 0:1], _im_size[:, :, 0:1], x1)
+                    y1 = torch.where(y1 > _im_size[:, :, 1:2], _im_size[:, :, 1:2], y1)
+                    pred_xyxy = T.cat([x0, y0, x1, y1], -1)
+                else:
+                    pred_xyxy = T.cat([pred_x0y0, pred_x1y1], -1)
+                boxes.append(pred_xyxy)
+                scores.append(pred_scores)
+
+                # -----------------------------------------------------------------
+                # boxes.append(box)
+                # scores.append(score)
+                # -----------------------------------------------------------------
+            print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+            if self.export_onnx:
+                return torch.cat(z, 1)
             yolo_boxes = torch.cat(boxes, 1)  # [N, A,  4]
             yolo_scores = torch.cat(scores, 1)  # [N, A, 80]
-            if self.export_onnx:
-                decode_output = torch.cat([yolo_boxes, yolo_scores], 2)  # [N, A, 4+80]
-                return decode_output
-
+            
             # nms
             preds = []
             nms_cfg = copy.deepcopy(self.nms_cfg)
@@ -521,6 +587,7 @@ class YOLOv3Head(torch.nn.Module):
                     preds.append(pred)
             elif nms_type == 'multiclass_nms':
                 preds = my_multiclass_nms(yolo_boxes, yolo_scores, **nms_cfg)
+            print(preds[0].shape)
             return preds
 
     def export_ncnn(self, ncnn_data, bottom_names, im_scale):

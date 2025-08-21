@@ -20,6 +20,7 @@ import torchvision
 import torch.nn as nn
 import torch.nn.functional as F
 from mmdet.models.custom_layers import MyDCNv2, ShapeSpec
+from dcn_v2 import DCNv2
 import mmdet.models.ncnn_utils as ncnn_utils
 
 
@@ -153,7 +154,16 @@ class ConvNormLayer(nn.Module):
             torch.nn.init.constant_(self.conv_offset.bias, 0.0)
 
             # 自实现的DCNv2
-            # self.conv = MyDCNv2(
+            self.conv = DCNv2(
+                in_channels=ch_in,
+                out_channels=ch_out,
+                kernel_size=filter_size,
+                stride=stride,
+                padding=(filter_size - 1) // 2,
+                dilation=1,
+                deformable_groups=groups)
+            # 官方DCN
+            # self.conv = torchvision.ops.DeformConv2d(
             #     in_channels=ch_in,
             #     out_channels=ch_out,
             #     kernel_size=filter_size,
@@ -162,16 +172,6 @@ class ConvNormLayer(nn.Module):
             #     dilation=1,
             #     groups=groups,
             #     bias=False)
-            # 官方DCN
-            self.conv = torchvision.ops.DeformConv2d(
-                in_channels=ch_in,
-                out_channels=ch_out,
-                kernel_size=filter_size,
-                stride=stride,
-                padding=(filter_size - 1) // 2,
-                dilation=1,
-                groups=groups,
-                bias=False)
             # 初始化权重
             torch.nn.init.xavier_normal_(self.conv.weight, gain=1.)
             self.conv.weight.param_lr = float(lr)
@@ -206,6 +206,8 @@ class ConvNormLayer(nn.Module):
             offset = offset_mask[:, :self.offset_channel, :, :]
             mask = offset_mask[:, self.offset_channel:, :, :]
             mask = torch.sigmoid(mask)
+            # print(self.conv)
+            # print(inputs.shape, offset.shape, mask.shape)
             out = self.conv(inputs, offset, mask=mask)
 
         if self.norm_type in ['bn', 'sync_bn']:

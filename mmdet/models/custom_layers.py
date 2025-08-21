@@ -21,48 +21,46 @@ import mmdet.models.ncnn_utils as ncnn_utils
 
 
 def paddle_yolo_box(conv_output, anchors, stride, num_classes, scale_x_y, im_size, clip_bbox, conf_thresh):
-    conv_output = conv_output.permute(0, 2, 3, 1)
-    conv_shape       = conv_output.shape
-    batch_size       = conv_shape[0]
-    output_size      = conv_shape[1]
-    anchor_per_scale = len(anchors)
-    conv_output = conv_output.reshape((batch_size, output_size, output_size, anchor_per_scale, 5 + num_classes))
-    conv_raw_dxdy = conv_output[:, :, :, :, 0:2]
-    conv_raw_dwdh = conv_output[:, :, :, :, 2:4]
-    conv_raw_conf = conv_output[:, :, :, :, 4:5]
-    conv_raw_prob = conv_output[:, :, :, :, 5: ]
+    conv_shape = conv_output.shape
+    batch_size = conv_shape[0]
+    anchor_per_scale = 3 # 现在是3
+    output_size = conv_shape[2]
+    # 输入 conv_output 形状已经是 [1, 3, 20, 20, 85]
+    # conv_output = conv_output.view(int(batch_size), anchor_per_scale, 85, int(output_size), int(output_size)).permute(0, 1, 3, 4, 2).contiguous()
+    # 使用split拆分通道（更高效的内存视图）
+    conv_raw_dxdy, conv_raw_dwdh, conv_raw_conf, conv_raw_prob = torch.split(
+        conv_output,
+        [2, 2, 1, 80],  # 拆分尺寸
+        dim=-1  # 沿最后一个维度拆分
+    )
 
-    rows = T.arange(0, output_size, dtype=T.float32, device=conv_raw_dxdy.device)
-    cols = T.arange(0, output_size, dtype=T.float32, device=conv_raw_dxdy.device)
-    rows = rows[np.newaxis, np.newaxis, :, np.newaxis, np.newaxis].repeat((1, output_size, 1, 1, 1))
-    cols = cols[np.newaxis, :, np.newaxis, np.newaxis, np.newaxis].repeat((1, 1, output_size, 1, 1))
-    offset = T.cat([rows, cols], dim=-1)
-    offset = offset.repeat((batch_size, 1, 1, anchor_per_scale, 1))
-    # Grid Sensitive
-    pred_xy = (scale_x_y * T.sigmoid(conv_raw_dxdy) + offset - (scale_x_y - 1.0) * 0.5 ) * stride
+    # 生成网格坐标
+    rows = torch.arange(output_size, dtype=torch.float32, device=conv_raw_dxdy.device)
+    cols = torch.arange(output_size, dtype=torch.float32, device=conv_raw_dxdy.device)
+    cols, rows = torch.meshgrid(cols, rows, indexing='ij')  # 都是[40,40]
 
-    device_name = conv_raw_dwdh.device.type
-    device_index = conv_raw_dwdh.device.index
-    # _anchors = T.Tensor(anchors, device=exp_wh.device)   # RuntimeError: legacy constructor for device type: cpu was passed device type: cuda, but device type must be: cpu
-    _anchors = torch.from_numpy(anchors)
-    if device_name == 'cuda':
-        _anchors = torch.from_numpy(anchors).cuda(device_index)
-    pred_wh = (T.exp(conv_raw_dwdh) * _anchors)
+    # 合并坐标并调整维度 [1,40,40,1,2]
+    shape = 1, anchor_per_scale, output_size, output_size, 2
+    offset = torch.stack([rows, cols], dim=-1).expand(shape) # 最终形状
+    # Grid Sensitive解码中心坐标
+    pred_xy = (scale_x_y * conv_raw_dxdy.sigmoid() + offset - (scale_x_y - 1.0) * 0.5) * stride
+    # print(pred_xy)
+    # 解码宽高
+    _anchors = torch.from_numpy(anchors).to(conv_raw_dwdh.device)  # [3,2]
+    pred_wh = (torch.exp(conv_raw_dwdh) * _anchors.view(1, anchor_per_scale, 1, 1, 2))  # [1,3,40,40,2]
 
-    pred_xyxy = T.cat([pred_xy - pred_wh / 2, pred_xy + pred_wh / 2], dim=-1)   # 左上角xy + 右下角xy
-    pred_conf = T.sigmoid(conv_raw_conf)
-    # mask = (pred_conf > conf_thresh).float()
-    pred_prob = T.sigmoid(conv_raw_prob)
-    pred_scores = pred_conf * pred_prob
-    # pred_scores = pred_scores * mask
-    # pred_xyxy = pred_xyxy * mask
+    # 转换为xyxy格式 [1,3,40,40,4]
+    pred_xyxy = torch.cat([
+        pred_xy - pred_wh / 2,  # 左上角
+        pred_xy + pred_wh / 2   # 右下角
+    ], dim=-1)
+    # 计算得分
+    # pred_conf = torch.sigmoid(conv_raw_conf)  # [1,3,40,40,1]
+    pred_scores = conv_raw_conf * conv_raw_prob.sigmoid()      # [1,3,40,40,80]
 
-    # paddle中实际的顺序
-    pred_xyxy = pred_xyxy.permute(0, 3, 1, 2, 4)
-    pred_scores = pred_scores.permute(0, 3, 1, 2, 4)
-
-    pred_xyxy = pred_xyxy.reshape((batch_size, output_size*output_size*anchor_per_scale, 4))
-    pred_scores = pred_scores.reshape((batch_size, pred_xyxy.shape[1], num_classes))
+    # 调整维度顺序并展平 [1,4800,4]和[1,4800,81]
+    pred_xyxy = pred_xyxy.permute(0, 3, 1, 2, 4).reshape(batch_size, -1, 4)
+    pred_scores = pred_scores.permute(0, 3, 1, 2, 4).reshape(batch_size, -1, num_classes)
 
     _im_size_h = im_size[:, 0:1]
     _im_size_w = im_size[:, 1:2]
